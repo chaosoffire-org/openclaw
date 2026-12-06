@@ -61,8 +61,7 @@ internal class TalkSpeakClient(
               json.encodeToJsonElement(directive ?: TalkDirective()).jsonObject.forEach { (name, value) -> put(name, value) }
             },
           ),
-          // Let the Gateway time out synthesis. Stop and disconnect still end this wait.
-          0,
+          45_000,
         )
       } catch (err: CancellationException) {
         throw err

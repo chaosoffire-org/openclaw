@@ -482,21 +482,18 @@ internal class WearGatewayRepository(
     )
   }
 
-  suspend fun send(attempt: WearSendAttempt): WearReplyOutcome? {
+  // True only for an explicit runless control completion, not ordinary send acceptance.
+  suspend fun send(attempt: WearSendAttempt): Boolean {
     val response =
       request(WearRpcMethod.ChatSend, attempt.phoneNodeId) {
         put("sessionKey", attempt.sessionKey)
         put("message", attempt.message)
         put("idempotencyKey", attempt.idempotencyKey)
       }
-    val ack = response.payload as? JsonObject ?: return null
+    val ack = response.payload as? JsonObject ?: return false
     // Phone projectAck forwards the stop result as {aborted: false/true}; it
     // omits Gateway ok/runIds. Missing runId alone (including legacy {}) is not proof.
-    return when {
-      ack.string("runId") == attempt.idempotencyKey && ack.string("status") == "ok" -> WearReplyOutcome.Final
-      "runId" !in ack && "status" !in ack && ack.boolean("aborted") != null -> WearReplyOutcome.Canceled
-      else -> null
-    }
+    return "runId" !in ack && "status" !in ack && ack.boolean("aborted") != null
   }
 
   suspend fun abort(

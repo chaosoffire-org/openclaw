@@ -1,6 +1,5 @@
 package ai.openclaw.app.chat
 
-import ai.openclaw.app.GatewayModelCatalogResult
 import ai.openclaw.app.GatewayModelSummary
 import ai.openclaw.app.asBooleanOrNull
 import ai.openclaw.app.asJsonStringOrNull
@@ -26,7 +25,6 @@ import ai.openclaw.app.gateway.SessionReactionsListParams
 import ai.openclaw.app.gateway.SessionReactionsListResult
 import ai.openclaw.app.gateway.SessionReactionsSetParams
 import ai.openclaw.app.gateway.SessionReactionsSetResult
-import ai.openclaw.app.gateway.isInboundMediaSource
 import ai.openclaw.app.gateway.parseChatSendAck
 import ai.openclaw.app.i18n.NativeText
 import ai.openclaw.app.i18n.nativeText
@@ -85,10 +83,6 @@ import java.util.concurrent.atomic.AtomicLong
 // Bounds one-shot search list fetches like the primary session list.
 internal const val SESSION_LIST_FETCH_LIMIT = 200
 internal const val SESSION_UNREAD_ACK_CAPABILITY = "session-unread-ack-contract"
-
-// chat.history defaults to 200 in chat-history-handler.ts and caps limit in chat-history-constants.ts.
-private const val CHAT_HISTORY_DEFAULT_ENTRIES = 200
-private const val CHAT_HISTORY_MAX_ENTRIES = 1000
 private const val SESSION_SCOPED_CHAT_METADATA_CAPABILITY = "session-scoped-chat-metadata"
 private const val SESSION_SCOPED_MODEL_CATALOG_CAPABILITY = "session-scoped-model-catalog"
 private val sessionClassificationFields = arrayOf("classification", "accountId", "peerKind", "isMain", "isBackground")
@@ -193,17 +187,6 @@ private data class ChatMetadataScope(
     }
 }
 
-private enum class ChatMetadataRefreshReason { Invalidation, Health, Status }
-
-private class ChatMetadataRefresh(
-  val sequence: Long,
-  val cacheScope: ChatCacheScope?,
-  val metadataScope: ChatMetadataScope,
-) {
-  var job: Job? = null
-  var statusRequested = false
-}
-
 class ChatController internal constructor(
   private val scope: CoroutineScope,
   private val json: Json,
@@ -235,12 +218,6 @@ class ChatController internal constructor(
     agentId: String?,
     artifactId: String,
   ) -> GatewayLoadedImage? = { _, _, _, _ -> null },
-  private val loadGatewayInboundImage: suspend (
-    gatewayId: String?,
-    sessionKey: String,
-    agentId: String?,
-    source: String,
-  ) -> GatewayLoadedImage? = { _, _, _, _ -> null },
   private val loadGatewayMediaArtifact: suspend (
     gatewayId: String?,
     sessionKey: String,
@@ -267,7 +244,6 @@ class ChatController internal constructor(
     gatewayAdvertisesMethod: (method: String) -> Boolean? = { null },
     gatewayAdvertisesCapability: (capability: String) -> Boolean? = { null },
     currentGatewayCatalogRevision: () -> Long = { 0L },
-    inboundMediaBasePath: () -> String? = { null },
     commandOutbox: ChatCommandOutbox,
     recordModelRecent: (String) -> Unit = {},
     onSessionDeleted: (ChatSessionDeletion) -> Unit = {},
@@ -296,9 +272,6 @@ class ChatController internal constructor(
     currentDefaultAgentId = currentDefaultAgentId,
     currentDefaultAgentRevision = currentDefaultAgentRevision,
     loadGatewayImageArtifact = session::loadImageArtifact,
-    loadGatewayInboundImage = { gatewayId, sessionKey, agentId, source ->
-      session.loadInboundImage(gatewayId, inboundMediaBasePath(), sessionKey, agentId, source)
-    },
     loadGatewayMediaArtifact = session::loadMediaArtifact,
     commandOutbox = commandOutbox,
     recordModelRecent = recordModelRecent,
@@ -307,17 +280,14 @@ class ChatController internal constructor(
     onAssistantReplyFinalized = onAssistantReplyFinalized,
   )
 
-  /** Loads either a managed artifact or a canonical Gateway-owned inbound image. */
-  suspend fun loadImageArtifact(imageLoadKey: String): GatewayLoadedImage? {
-    val normalizedKey = imageLoadKey.trim().takeIf(String::isNotEmpty) ?: return null
-    if (normalizedKey.startsWith("media://", ignoreCase = true) && !isInboundMediaSource(normalizedKey)) return null
+  suspend fun loadImageArtifact(artifactId: String): GatewayLoadedImage? {
+    val normalizedArtifactId = artifactId.trim().takeIf(String::isNotEmpty) ?: return null
     val sessionKey = normalizeRequestedSessionKey(_sessionKey.value)
-    val load = if (isInboundMediaSource(normalizedKey)) loadGatewayInboundImage else loadGatewayImageArtifact
-    return load(
+    return loadGatewayImageArtifact(
       currentCacheScope()?.gatewayId,
       sessionKey,
       resolveAgentIdForSessionKey(sessionKey),
-      normalizedKey,
+      normalizedArtifactId,
     )
   }
 
@@ -444,9 +414,7 @@ class ChatController internal constructor(
   private val activeSessionReads = mutableSetOf<SessionSettingsRead>()
   private val progressCardUpgradeError = nativeText("Update the gateway to load progress cards for this agent.")
   private val sessionSettingsRefreshError = nativeText("Could not refresh session settings. Refresh before sending.")
-  private val chatMetadataLoadError = nativeText("Could not refresh chat metadata. Tap Refresh to try again.")
   private val chatMetadataRefreshError = nativeText("Could not refresh models. Tap Refresh to try again.")
-  private var chatMetadataCatalogWarning: NativeText? = null
 
   // Guarded by gatewayScopeApplyLock; stable gateway keys retain choices across reconnects.
   private val lastSelectedChatSessionByOwner = mutableMapOf<ChatAgentSessionSelectionOwner, RememberedChatSession>()
@@ -497,16 +465,9 @@ class ChatController internal constructor(
     val optimisticMessage: ChatMessage,
   )
 
-  internal data class ChatRunOwner(
+  private data class ChatRunOwner(
     val owner: ChatComposerOwner,
     val runId: String,
-  )
-
-  internal data class StreamingAssistant(
-    val owner: ChatRunOwner?,
-    val text: String,
-    /** Retain the live reader when the send acknowledgement replaces the local run ID. */
-    val readerKey: String? = owner?.runId,
   )
 
   private data class RunLifecycleOwner(
@@ -586,8 +547,7 @@ class ChatController internal constructor(
 
   private val _streamingAssistantText = MutableStateFlow<String?>(null)
   val streamingAssistantText: StateFlow<String?> = _streamingAssistantText.asStateFlow()
-  private val streamingAssistantState = MutableStateFlow<StreamingAssistant?>(null)
-  internal val streamingAssistant: StateFlow<StreamingAssistant?> = streamingAssistantState.asStateFlow()
+  private var streamingAssistantOwner: ChatRunOwner? = null
 
   private val turnToolCallsById = ConcurrentHashMap<Pair<ChatRunOwner?, String>, ChatPendingToolCall>()
   private val _pendingToolCalls = MutableStateFlow<List<ChatPendingToolCall>>(emptyList())
@@ -607,27 +567,6 @@ class ChatController internal constructor(
   val progressCard: StateFlow<ChatProgressCard?> = _progressCard.asStateFlow()
 
   @Volatile private var progressCardScopeKey: String? = null
-
-  @Volatile private var progressCardNeedsRetry = false
-
-  private val sessionGroupCatalogSequence = AtomicLong(0L)
-  private val sessionGroupCatalogMutable = MutableStateFlow(SessionGroupCatalogSnapshot())
-  internal val sessionGroupCatalog: StateFlow<SessionGroupCatalogSnapshot> = sessionGroupCatalogMutable.asStateFlow()
-
-  internal fun refreshSessionGroups() {
-    val gatewayScope = currentCacheScope() ?: return
-    val lease = captureRequestLease(gatewayScope) ?: return
-    val sequence = sessionGroupCatalogSequence.incrementAndGet()
-    scope.launch {
-      val catalog =
-        runCatchingCancellable {
-          parseSessionGroupCatalog(lease.request("sessions.groups.list", "{}"))
-        }.getOrNull() ?: return@launch
-      publishGatewayState(lease, { gatewayScope == currentCacheScope() && sequence == sessionGroupCatalogSequence.get() }) {
-        sessionGroupCatalogMutable.value = catalog
-      }
-    }
-  }
 
   private val _sessions = MutableStateFlow<List<ChatSessionEntry>>(emptyList())
   private val presentedSessions = MutableStateFlow<List<ChatSessionEntry>>(emptyList())
@@ -823,22 +762,6 @@ class ChatController internal constructor(
   // across durable outbox suspension points; same-owner history reloads keep their projection.
   private val chatSelectionGeneration = MutableStateFlow(0L)
   internal val selectionGeneration: StateFlow<Long> = chatSelectionGeneration.asStateFlow()
-
-  // Cursor reads serialize through publication: request order cannot order two
-  // deltas read from the same cursor. Existing generations still retire routes.
-  private data class HistoryWindow(
-    val owner: ChatTranscriptHistoryRefresh.Owner,
-    val history: ChatHistory,
-    val mutex: Mutex = Mutex(),
-    val liveMessages: List<ChatMessage> = emptyList(),
-    val needsDefaults: Boolean = false,
-    val paging: Boolean = false,
-  )
-
-  private var historyWindow: HistoryWindow? = null
-  private val historyPagingMutable = MutableStateFlow(ChatHistoryPaging())
-  internal val historyPaging: StateFlow<ChatHistoryPaging> = historyPagingMutable.asStateFlow()
-
   private val historyRequestSequence = AtomicLong(0)
   private val settingsPublicationGeneration = AtomicLong(0)
   private val sessionsRequestSequence = AtomicLong(0)
@@ -867,29 +790,10 @@ class ChatController internal constructor(
   private val chatMetadataRequestSequence = AtomicLong(0)
   private var chatMetadataScope: ChatMetadataScope? = null
   private var chatMetadataLoaded = false
-  private var chatMetadataRefresh: ChatMetadataRefresh? = null
-  private var chatMetadataNeedsStatusRefresh = false
   private var sessionsListArchived = false
 
   // Retained selection and event rows must not enlarge the next requested page.
   private var sessionsListLimit: Int? = null
-  private var sessionRosterNextOffset: Int? = null
-  private var sessionRosterLoadedLimit: Int? = null
-  private val sessionRosterHasMoreMutable = MutableStateFlow(false)
-  internal val sessionRosterHasMore: StateFlow<Boolean> = sessionRosterHasMoreMutable.asStateFlow()
-  private val sessionRosterLoadingMoreMutable = MutableStateFlow(false)
-  internal val sessionRosterLoadingMore: StateFlow<Boolean> = sessionRosterLoadingMoreMutable.asStateFlow()
-  private val sessionRosterLoadFailedMutable = MutableStateFlow(false)
-  internal val sessionRosterLoadFailed: StateFlow<Boolean> = sessionRosterLoadFailedMutable.asStateFlow()
-  private val sessionRosterLoadMutex = Mutex()
-
-  private fun clearSessionRosterPaging() {
-    sessionRosterNextOffset = null
-    sessionRosterLoadedLimit = null
-    sessionRosterHasMoreMutable.value = false
-    sessionRosterLoadingMoreMutable.value = false
-    sessionRosterLoadFailedMutable.value = false
-  }
 
   // One acknowledgement per unread episode: the pending flag clears when the
   // server-confirmed read (unread=false) arrives, so fresh activity on the open
@@ -990,9 +894,7 @@ class ChatController internal constructor(
     clearOutboxBranchReconciliation()
     synchronized(gatewayScopeApplyLock) {
       historyLoadGeneration.incrementAndGet()
-      clearHistoryWindow()
       restoreRunStateOnReconnect = true
-      progressCardNeedsRetry = true
       pendingHealthRefresh = null
       _healthOk.value = false
       _defaultModelRef.value = null
@@ -1119,14 +1021,11 @@ class ChatController internal constructor(
       clearProgressCard()
       liveHistoryMarker = null
       publishSessions(emptyList())
-      sessionGroupCatalogSequence.incrementAndGet()
-      sessionGroupCatalogMutable.value = SessionGroupCatalogSnapshot()
       publishRunPresentation()
       clearQuestions()
       applyThinkingMetadata(null)
       sessionsListArchived = false
       sessionsListLimit = null
-      clearSessionRosterPaging()
       unreadPatchSessionKey = null
       unreadActivationObserved = false
       unreadActivationMarkedUnreadAt = null
@@ -1294,7 +1193,6 @@ class ChatController internal constructor(
     publishSessions(emptyList())
     sessionsListArchived = false
     sessionsListLimit = null
-    clearSessionRosterPaging()
     val generation = beginHistoryLoad(key, ownerAgentId = null)
     bootstrap(sessionKey = key, generation = generation)
   }
@@ -1323,7 +1221,7 @@ class ChatController internal constructor(
   fun refresh() {
     syncSessionReactions(force = true)
     synchronized(gatewayScopeApplyLock) {
-      if (!isChatMetadataNotice(_errorText.value)) updateErrorText(null)
+      if (_errorText.value != chatMetadataRefreshError) updateErrorText(null)
     }
     refreshCommands()
     refreshHistoryForRecovery(forceHealth = true)
@@ -1333,27 +1231,8 @@ class ChatController internal constructor(
     limit: Int? = null,
     archived: Boolean = false,
   ) {
-    scope.launch { fetchSessionsForCurrentWindow(limit, archived) }
+    scope.launch { fetchSessions(limit = limit, archived = archived) }
   }
-
-  internal suspend fun loadMoreSessions(): Boolean =
-    sessionRosterLoadMutex.withLock {
-      val offset = sessionRosterNextOffset ?: return false
-      if (sessionsListArchived || !sessionRosterHasMoreMutable.value) return false
-      val owner = currentCacheScope()
-      val ownerAgentId = resolveAgentIdForSessionKey(_sessionKey.value)
-      sessionRosterLoadingMoreMutable.value = true
-      sessionRosterLoadFailedMutable.value = false
-      try {
-        val loaded = fetchSessions(sessionsListLimit ?: SIDEBAR_SESSION_ROSTER_LIMIT, offset = offset, append = true)
-        if (owner == currentCacheScope() && ownerAgentId == resolveAgentIdForSessionKey(_sessionKey.value)) {
-          sessionRosterLoadFailedMutable.value = !loaded
-        }
-        loaded
-      } finally {
-        if (owner == currentCacheScope()) sessionRosterLoadingMoreMutable.value = false
-      }
-    }
 
   internal suspend fun patchSession(request: ChatSessionPatch): Boolean =
     with(request) {
@@ -1603,7 +1482,7 @@ class ChatController internal constructor(
         }
       val lease = captureRequestLease(requestCacheScope) ?: throw GatewayRequestNotEnqueued("not connected")
       val createdKey = parseCreatedSessionKey(json, requestSessionCreate(requestCacheScope, params, lease))
-      fetchSessionsForCurrentWindow(archived = false)
+      fetchSessions(limit = sessionsListLimit, archived = false)
       createdKey
     } catch (err: Throwable) {
       updateErrorText(err.message)
@@ -2402,9 +2281,7 @@ class ChatController internal constructor(
     val createGatewayScope = selection.gatewayScope
     val parentKey = selection.sessionKey
     val ownerAgentId = selection.ownerAgentId
-    // Ordinary New is a parallel chat. An in-progress response stays on the
-    // open conversation; only an explicit worktree start still waits for it.
-    if (worktree && _pendingRunCount.value > 0) {
+    if (_pendingRunCount.value > 0) {
       updateLocalizedErrorText(nativeText("Wait for the current response to finish before starting a new chat."))
       return false
     }
@@ -2472,47 +2349,9 @@ class ChatController internal constructor(
 
   /** Refreshes the available text slash commands for the current gateway. */
   fun refreshCommands() {
-    refreshChatMetadata(ChatMetadataRefreshReason.Invalidation)
-  }
-
-  internal fun refreshCommandsFromLegacyHint(): Boolean =
-    synchronized(gatewayScopeApplyLock) {
-      val active = chatMetadataRefresh
-      if (
-        active?.sequence == chatMetadataRequestSequence.get() &&
-        active.cacheScope == currentCacheScope() && active.metadataScope == currentChatMetadataScope()
-      ) {
-        // NodeRuntime retains this hint for its next fixed window; do not retire a valid read.
-        return@synchronized false
-      }
-      refreshCommands()
-      true
-    }
-
-  private fun refreshChatMetadata(reason: ChatMetadataRefreshReason): Job? {
-    val refresh =
-      synchronized(gatewayScopeApplyLock) {
-        val metadataScope = currentChatMetadataScope() ?: return null
-        val cacheScope = currentCacheScope()
-        val active = chatMetadataRefresh
-        if (
-          reason != ChatMetadataRefreshReason.Invalidation &&
-          active?.sequence == chatMetadataRequestSequence.get() &&
-          active.cacheScope == cacheScope && active.metadataScope == metadataScope
-        ) {
-          if (reason == ChatMetadataRefreshReason.Status) active.statusRequested = true
-          return active.job
-        }
-        if (reason == ChatMetadataRefreshReason.Health && hasCurrentChatMetadata()) return null
-        if (reason == ChatMetadataRefreshReason.Status && hasCurrentChatMetadata() && !chatMetadataNeedsStatusRefresh) return null
-        // Genuine invalidations fence queued old results immediately; observations join them.
-        ChatMetadataRefresh(chatMetadataRequestSequence.incrementAndGet(), cacheScope, metadataScope).also { next ->
-          next.job = scope.launch(start = CoroutineStart.LAZY) { fetchChatMetadata(next) }
-          chatMetadataRefresh = next
-        }
-      }
-    refresh.job?.start()
-    return refresh.job
+    // Retire old reads before queued work runs; keep the last accepted same-scope catalog.
+    val requestSequence = chatMetadataRequestSequence.incrementAndGet()
+    scope.launch { fetchChatMetadata(requestSequence) }
   }
 
   /** Updates or clears the explicit Fast Mode override for future runs in one session. */
@@ -3103,7 +2942,6 @@ class ChatController internal constructor(
     val (generation, selectionChanged) =
       synchronized(gatewayScopeApplyLock) {
         val generation = historyLoadGeneration.incrementAndGet()
-        clearHistoryWindow()
         val changed = _sessionKey.value != key || _sessionOwnerAgentId.value != owner
         if (changed) chatSelectionGeneration.update { it + 1 }
         _sessionKey.value = key
@@ -3159,112 +2997,6 @@ class ChatController internal constructor(
       }
     if (selectionChanged) refreshProgressCard()
     return generation
-  }
-
-  private fun currentHistoryOwner(): ChatTranscriptHistoryRefresh.Owner =
-    ChatTranscriptHistoryRefresh.Owner(
-      _sessionKey.value,
-      historyLoadGeneration.get(),
-      currentCacheScope(),
-      resolveAgentIdForSessionKey(_sessionKey.value),
-      currentDefaultAgentRevision().takeIf { activeSessionTracksDefaultAgent(_sessionKey.value) },
-    )
-
-  private fun clearHistoryWindow() {
-    historyWindow = null
-    historyPagingMutable.value = ChatHistoryPaging()
-  }
-
-  /** Page reads never reconcile branch/run/outbox state from an older slice. */
-  internal fun loadHistoryPage(older: Boolean) {
-    val window =
-      synchronized(gatewayScopeApplyLock) {
-        val current = currentHistoryOwner()
-        val window = historyWindow?.takeIf { it.owner == current } ?: return
-        if (window.needsDefaults) {
-          // Retry the authoritative refresh before admitting another paging request.
-          if (!_historyLoading.value) refreshHistoryForRecovery(invalidateDefaultModel = true)
-          return
-        }
-        if (window.paging) return
-        if ((if (older) window.history.olderCursor else window.history.newerCursor) == null) return
-        historyWindow = window.copy(paging = true)
-        historyPagingMutable.value = historyPagingMutable.value.copy(loading = true, failed = false)
-        window
-      }
-    val owner = window.owner
-    scope.launch {
-      try {
-        window.mutex.withLock {
-          val seen = mutableSetOf<String>()
-          while (true) {
-            val window =
-              synchronized(gatewayScopeApplyLock) {
-                historyWindow?.takeIf { it.owner == owner && owner == currentHistoryOwner() }
-              } ?: return@withLock
-            val cursor = (if (older) window.history.olderCursor else window.history.newerCursor) ?: return@withLock
-            if (!seen.add(cursor)) error("History returned a repeated page boundary. Refresh chat to retry.")
-            val params =
-              sessionRequestParams(owner.sessionKey, checkNotNull(owner.agentId)) {
-                put("cursor", JsonPrimitive(cursor))
-              }.toString()
-            val lease = captureRequestLease(owner.gatewayScope) ?: throw GatewayRequestNotEnqueued("not connected")
-            val response =
-              lease.request("chat.history", params) { enqueue ->
-                synchronized(gatewayScopeApplyLock) {
-                  if (owner != currentHistoryOwner()) throw GatewayRequestNotEnqueued("history owner changed")
-                  enqueue()
-                }
-              }
-            val page = parseHistory(response, owner.sessionKey, window.history.messages, directional = true)
-            if (page.sessionId != window.history.sessionId) throw InvalidHistoryCursor()
-            val nextCursor = if (older) page.olderCursor else page.newerCursor
-            if (nextCursor != null && nextCursor in seen) error("History returned a repeated page boundary. Refresh chat to retry.")
-            var added = false
-            val applied =
-              publishGatewayState(lease, { owner == currentHistoryOwner() }) {
-                val current = historyWindow?.takeIf { it.owner == owner && it.history === window.history } ?: return@publishGatewayState false
-                val messages = composeChatHistoryActivity(mergeHistoryMessages(current.history.messages, page.messages, older))
-                added = messages.size > current.history.messages.size
-                val merged =
-                  current.history.copy(
-                    messages = messages,
-                    olderCursor = if (older) page.olderCursor else current.history.olderCursor,
-                    olderComplete = if (older) page.olderComplete else current.history.olderComplete,
-                    newerCursor = if (older) current.history.newerCursor else page.newerCursor,
-                    // An older page's reverse cursor describes the page, not our tail.
-                    deltaCursor = if (older) current.history.deltaCursor else page.deltaCursor ?: current.history.deltaCursor,
-                  )
-                historyWindow = current.copy(history = merged)
-                _messages.value = mergeOptimisticMessages(mergeHistoryMessages(messages, current.liveMessages), optimisticMessagesByRunId.values)
-                historyPagingMutable.value = ChatHistoryPaging(merged.olderCursor != null, merged.newerCursor != null, loading = true, olderComplete = merged.olderComplete)
-                enqueueTranscriptCacheWrite(owner.gatewayScope, checkNotNull(owner.agentId), owner.sessionKey, messages, null)
-                true
-              }
-            if (applied != true || (older && added) || nextCursor == null) return@withLock
-            // Hidden/duplicate-only pages still advance. Keep walking until visible
-            // content or exhaustion; transport awaits remain cancellation points.
-          }
-        }
-      } catch (err: CancellationException) {
-        throw err
-      } catch (_: InvalidHistoryCursor) {
-        synchronized(gatewayScopeApplyLock) {
-          if (owner == currentHistoryOwner()) refreshHistoryForRecovery(reopenWindow = true)
-        }
-      } catch (_: Throwable) {
-        synchronized(gatewayScopeApplyLock) {
-          if (owner == currentHistoryOwner()) historyPagingMutable.value = historyPagingMutable.value.copy(failed = true)
-        }
-      } finally {
-        synchronized(gatewayScopeApplyLock) {
-          if (owner == currentHistoryOwner()) {
-            historyWindow = historyWindow?.copy(paging = false)
-            historyPagingMutable.value = historyPagingMutable.value.copy(loading = false)
-          }
-        }
-      }
-    }
   }
 
   private fun hasCurrentHistorySnapshot(sessionKey: String): Boolean {
@@ -3359,7 +3091,7 @@ class ChatController internal constructor(
       } else {
         "off"
       }
-    val text = if (trimmed.isEmpty() && attachments.isNotEmpty()) CHAT_ATTACHMENT_PLACEHOLDER_TEXT else trimmed
+    val text = if (trimmed.isEmpty() && attachments.isNotEmpty()) "See attached." else trimmed
 
     // Every send is journaled before the composer clears or any network attempt can lose
     // ownership; the durable row is the single recovery owner across process death.
@@ -3437,9 +3169,6 @@ class ChatController internal constructor(
         optimisticMessage = optimisticUserMessage(runId = runId, text = text, attachments = attachments),
       )
     pendingRunProjectionsByRunId[runId] = projection
-    // Until the request settles, an idle recovery snapshot cannot prove this input ended.
-    // Keep the same uncertainty owner used after a lost ACK, including during admission.
-    unknownOutcomeRunIds.add(runId)
     // Admission may outlive its UI selection; only that selection projects before the ACK.
     if (ownsCapturedUi()) projectPendingRun(runId)
 
@@ -3481,12 +3210,6 @@ class ChatController internal constructor(
 
   private fun advertisedRunIds(session: ChatSessionEntry? = currentSelectedSession()): List<String> = session?.activeRunIds.orEmpty().distinct()
 
-  private fun localRunKey(runId: String): String =
-    pendingRunProjectionsByRunId[runId]?.optimisticMessage?.id
-      ?: optimisticMessagesByRunId[runId]?.id
-      ?: unresolvedRepliesByRunId[runId]?.id
-      ?: runId
-
   private fun publishRunPresentation() {
     synchronized(gatewayScopeApplyLock) {
       val localRunIds = synchronized(pendingRuns) { pendingRuns.toSet() }
@@ -3512,7 +3235,10 @@ class ChatController internal constructor(
       val clockKey =
         when {
           selectedRunId != null && selectedRunId in liveLocalRunIds -> {
-            localRunKey(selectedRunId)
+            pendingRunProjectionsByRunId[selectedRunId]?.optimisticMessage?.id
+              ?: optimisticMessagesByRunId[selectedRunId]?.id
+              ?: unresolvedRepliesByRunId[selectedRunId]?.id
+              ?: selectedRunId
           }
 
           selectedRunId != null -> {
@@ -3901,12 +3627,12 @@ class ChatController internal constructor(
 
       "health" -> {
         refreshQuestions()
-        if (progressCardNeedsRetry) refreshProgressCard()
+        refreshProgressCard()
         if (restoreRunStateOnReconnect) {
           refreshHistoryForRecovery(forceHealth = true)
         } else {
           markHealthOk()
-          refreshChatMetadata(ChatMetadataRefreshReason.Health)
+          if (!hasCurrentChatMetadata()) refreshCommands()
         }
       }
 
@@ -3927,28 +3653,7 @@ class ChatController internal constructor(
       }
 
       "chat.metadata.changed" -> {
-        val change = payloadJson?.let { runCatching { json.parseToJsonElement(it).asObjectOrNull() }.getOrNull() }
-        val changedAgentId = change.nonBlankString("agentId")
-        val selectedAgentId = resolveAgentIdForSessionKey(_sessionKey.value)
-        val affectsSelectedAgent = changedAgentId == null || selectedAgentId == null || changedAgentId.equals(selectedAgentId, ignoreCase = true)
-        // Usage publications leave commands and model choices unchanged. Missing
-        // flags retain the full refresh used by older Gateways.
-        if (
-          change?.get("modelSelectionChanged").asBooleanOrNull() == true ||
-          (
-            affectsSelectedAgent &&
-              (
-                change?.get("modelCatalogChanged").asBooleanOrNull() != false ||
-                  change?.get("commandsChanged").asBooleanOrNull() != false ||
-                  change?.get("authChanged").asBooleanOrNull() == true
-              )
-          )
-        ) {
-          refreshCommands()
-        } else if (affectsSelectedAgent && change?.get("modelCatalogStatusChanged").asBooleanOrNull() == true) {
-          // Pending-provider settlement does not invalidate the rows already being read.
-          refreshChatMetadata(ChatMetadataRefreshReason.Status)
-        }
+        refreshCommands()
       }
 
       "config.changed" -> {
@@ -4419,33 +4124,13 @@ class ChatController internal constructor(
     forceHealth: Boolean = false,
     cacheReady: CompletableDeferred<Unit>? = null,
     invalidateDefaultModel: Boolean = false,
-    reopenWindow: Boolean = false,
   ) {
     val (key, generation) =
       synchronized(gatewayScopeApplyLock) {
         // Automatic hydration retries history failures without dismissing unrelated action errors.
         if (historyLoadErrorGeneration != null) updateErrorText(null)
         val key = normalizeRequestedSessionKey(_sessionKey.value)
-        val previousGeneration = historyLoadGeneration.get()
         val generation = historyLoadGeneration.incrementAndGet()
-        // Same-route refresh retains loaded pages. Disconnect/reset/branch paths
-        // retire them instead; cached rows never supply cursor authority.
-        if (reopenWindow) {
-          clearHistoryWindow()
-        } else {
-          historyWindow?.takeIf { it.owner.generation == previousGeneration }?.let {
-            historyWindow =
-              it.copy(
-                owner = it.owner.copy(generation = generation),
-                mutex = Mutex(),
-                needsDefaults = it.needsDefaults || invalidateDefaultModel,
-                paging = false,
-              )
-          }
-          val paging = historyPagingMutable.value
-          val updatingDefaults = historyWindow?.needsDefaults == true
-          historyPagingMutable.value = paging.copy(loading = updatingDefaults, failed = paging.failed && !updatingDefaults)
-        }
         if (invalidateDefaultModel) _defaultModelRef.value = null
         _sessionKey.value = key
         _historyLoading.value = true
@@ -4500,9 +4185,6 @@ class ChatController internal constructor(
       } catch (err: Throwable) {
         synchronized(gatewayScopeApplyLock) {
           if (!isCurrentHistoryLoad(sessionKey, _sessionKey.value, generation, historyLoadGeneration.get())) return@async
-          if (historyWindow?.needsDefaults == true) {
-            historyPagingMutable.value = historyPagingMutable.value.copy(loading = false, failed = true)
-          }
           updateErrorText(err.message, historyGeneration = generation)
         }
       } finally {
@@ -4542,31 +4224,6 @@ class ChatController internal constructor(
     refreshBranches: Boolean = false,
     mutationReconciliationState: ChatOutboxBranchState? = null,
     transcriptOwner: ChatTranscriptHistoryRefresh.Owner? = null,
-  ): HistoryRefreshResult {
-    // Snapshot-only Gateways retain their existing independent read semantics.
-    // A cursor-backed window has one read/publication lane; route retirement does
-    // not wait for an obsolete network request to release another owner's lock.
-    val mutex =
-      synchronized(gatewayScopeApplyLock) {
-        historyWindow?.takeIf { it.owner == currentHistoryOwner() && (it.history.deltaCursor != null || it.history.newerCursor != null || it.history.olderCursor != null) }?.mutex
-      }
-    if (mutex != null) mutex.lock()
-    try {
-      return fetchAndApplyHistoryOwned(sessionKey, generation, purpose, runIdsToReconcile, markCompletedTranscript, refreshBranches, mutationReconciliationState, transcriptOwner)
-    } finally {
-      mutex?.unlock()
-    }
-  }
-
-  private suspend fun fetchAndApplyHistoryOwned(
-    sessionKey: String,
-    generation: Long,
-    purpose: HistoryRefreshPurpose,
-    runIdsToReconcile: Set<String>,
-    markCompletedTranscript: Boolean,
-    refreshBranches: Boolean,
-    mutationReconciliationState: ChatOutboxBranchState?,
-    transcriptOwner: ChatTranscriptHistoryRefresh.Owner?,
   ): HistoryRefreshResult {
     var requestSequence = historyRequestSequence.incrementAndGet()
     val healthRefresh =
@@ -4625,71 +4282,27 @@ class ChatController internal constructor(
         var historyBranchState = mutationReconciliationState ?: branchSnapshot?.let { branchState(it) }
         val activeRequestSequence = requestSequence
         synchronized(gatewayScopeApplyLock) { activeHistoryReads[activeRequestSequence] = ::isCurrent }
-        val windowOwner =
-          ChatTranscriptHistoryRefresh.Owner(
-            sessionKey,
-            generation,
-            requestCacheScope,
-            requestAgentId,
-            requestDefaultAgentRevision.takeIf { requestTracksDefaultAgent },
-          )
-        val window = synchronized(gatewayScopeApplyLock) { historyWindow?.takeIf { it.owner == windowOwner } }
         val history: ChatHistory
-        val publicationBeforeRead = synchronized(gatewayScopeApplyLock) { latestAppliedHistoryRequest }
         var appliedHistoryEntry: ChatSessionEntry? = null
         val applied =
           try {
             history =
               try {
-                suspend fun readHistory(
-                  cursor: String?,
-                  limit: Int? = null,
-                  older: Boolean = false,
-                ): ChatHistory {
-                  val historyParams =
-                    sessionRequestParams(sessionKey, requestAgentId) {
-                      cursor?.let { put("cursor", JsonPrimitive(it)) }
-                      limit?.let { put("limit", JsonPrimitive(it)) }
-                    }.toString()
-                  val historyJson =
-                    if (transcriptOwner == null) {
-                      requestGatewayBound(requestCacheScope?.gatewayId, "chat.history", historyParams)
-                    } else {
-                      val lease = captureRequestLease(requestCacheScope) ?: throw GatewayRequestNotEnqueued("not connected")
-                      lease.request("chat.history", historyParams) { enqueue ->
-                        synchronized(gatewayScopeApplyLock) {
-                          if (!isCurrent()) throw GatewayRequestNotEnqueued("history owner changed")
-                          enqueue()
-                        }
+                val historyParams =
+                  sessionRequestParams(sessionKey, requestAgentId).toString()
+                val historyJson =
+                  if (transcriptOwner == null) {
+                    requestGatewayBound(requestCacheScope?.gatewayId, "chat.history", historyParams)
+                  } else {
+                    val lease = captureRequestLease(requestCacheScope) ?: throw GatewayRequestNotEnqueued("not connected")
+                    lease.request("chat.history", historyParams) { enqueue ->
+                      synchronized(gatewayScopeApplyLock) {
+                        if (!isCurrent()) throw GatewayRequestNotEnqueued("history owner changed")
+                        enqueue()
                       }
                     }
-                  return parseHistory(historyJson, sessionKey, if (older) emptyList() else _messages.value, window?.history.takeIf { cursor != null && !older }, directional = older)
-                }
-                // Only advertised cursors opt into incremental reads. Invalid
-                // replies never publish or advance the last accepted cursor.
-                val previous = window?.takeIf { it.needsDefaults }?.history
-                val cursor = window?.history?.deltaCursor.takeUnless { previous != null || window?.history?.newerCursor != null }
-
-                suspend fun readWindow(
-                  cursor: String?,
-                  limit: Int? = null,
-                ): ChatHistory {
-                  val page = readHistory(cursor, limit)
-                  if (previous == null) return page
-                  return refreshLoadedHistory(previous, page) { olderCursor, count -> readHistory(olderCursor, count, older = true) }
-                }
-                // Keep the normal tail size for a fresh or reconnected chat. A settings
-                // refresh and its retry both request the already-loaded rows.
-                val count = previous?.messages?.size ?: 0
-                val limit = count.coerceAtMost(CHAT_HISTORY_MAX_ENTRIES).takeIf { it > CHAT_HISTORY_DEFAULT_ENTRIES }
-                try {
-                  readWindow(cursor, limit)
-                } catch (err: InvalidHistoryCursor) {
-                  if (cursor == null && previous == null) throw err
-                  if (!synchronized(gatewayScopeApplyLock) { isCurrent() }) return HistoryRefreshResult.Superseded
-                  // Reopen with fresh cursors. If it is still the same window, retry the restore once.
-                  readWindow(null, limit)
-                }
+                  }
+                parseHistory(historyJson, sessionKey = sessionKey, previousMessages = _messages.value)
               } catch (err: CancellationException) {
                 throw err
               } catch (err: Throwable) {
@@ -4698,7 +4311,6 @@ class ChatController internal constructor(
               }
             historyPublicationMutex.withLock {
               if (!synchronized(gatewayScopeApplyLock) { isCurrent() }) return@withLock HistoryRefreshResult.Superseded
-              if (history.isDelta && synchronized(gatewayScopeApplyLock) { latestAppliedHistoryRequest != publicationBeforeRead }) return@withLock null
               val previousState =
                 historyBranchState?.let { captured ->
                   // Continue only a committed history publication from this load. Never recapture after
@@ -4738,17 +4350,11 @@ class ChatController internal constructor(
                     purpose
                   }
                 val reconcileRunState = appliedPurpose != HistoryRefreshPurpose.Transcript
-                if (history.isDelta && !reconcileRunState) {
-                  appliedHistoryEntry = updateSessionFromHistory(history, requestAgentId, publishRunState = false, preserveSessionSettings = true)
-                }
                 val runIdsOwnedAfterRequest =
                   synchronized(pendingRuns) {
                     pendingRuns.filterNotTo(mutableSetOf()) { it in runIdsOwnedAtRequest }
                   }
                 latestAppliedHistoryRequest = requestSequence
-                val paging = historyWindow?.takeIf { it.owner == windowOwner }?.paging == true
-                historyWindow = HistoryWindow(windowOwner, history, window?.mutex ?: Mutex(), paging = paging)
-                historyPagingMutable.value = ChatHistoryPaging(history.olderCursor != null, history.newerCursor != null, loading = paging, olderComplete = history.olderComplete)
                 _defaultModelRef.value = history.defaultModelRef
                 if (mutationReconciliationState == null && branchSnapshot != null && historyBranchState != previousState) {
                   historyBranchState?.let { publishedHistoryBranch = PublishedHistoryBranch(branchSnapshot, generation, it) }
@@ -4782,16 +4388,7 @@ class ChatController internal constructor(
                         !unresolvedRepliesByRunId.containsKey(it)
                     }.forEach { clearPendingRun(it, publishRunState = false) }
                 }
-                val confirmedIds = history.messages.mapNotNullTo(mutableSetOf()) { it.entryId }
-                val pendingLive =
-                  window
-                    ?.liveMessages
-                    .orEmpty()
-                    .filter { it.entryId !in confirmedIds }
-                    .takeIf { history.isDelta }
-                    .orEmpty()
-                historyWindow = historyWindow?.copy(liveMessages = pendingLive)
-                val nextMessages = mergeOptimisticMessages(incoming = mergeHistoryMessages(history.messages, pendingLive), optimistic = optimisticMessagesByRunId.values)
+                val nextMessages = mergeOptimisticMessages(incoming = history.messages, optimistic = optimisticMessagesByRunId.values)
                 _messagesFromCache.value = false
                 _messages.value = nextMessages
                 val previousAnchor = _transcriptAnchor.value?.takeIf { it.sessionKey == sessionKey }
@@ -4871,7 +4468,6 @@ class ChatController internal constructor(
         }
         pollHealthIfNeeded(sessionKey, generation)
         if (outboxChanged) kickFlushForRoutedBacklog()
-        if (history.newerCursor != null) loadHistoryPage(older = false)
         return applied
       }
     } finally {
@@ -4899,7 +4495,7 @@ class ChatController internal constructor(
     previousState: ChatOutboxBranchState,
     history: ChatHistory,
   ): ChatOutboxBranchState? {
-    val tip = if (history.hasActiveLeafEntryId) history.activeLeafEntryId else history.messages.asReversed().firstNotNullOfOrNull { it.entryId }
+    val tip = history.messages.asReversed().firstNotNullOfOrNull { it.entryId }
     if (previousState.switchPendingSinceMs != null || (tip == null && history.messages.isNotEmpty())) return previousState
     val persistedAttempts =
       if (previousState.lastActiveLeafEntryId == null) history.persistedOutboxAttempts(commandOutbox.load(gatewayId)) else emptyMap()
@@ -5036,9 +4632,6 @@ class ChatController internal constructor(
   private suspend fun fetchSessions(
     limit: Int?,
     archived: Boolean = false,
-    offset: Int? = null,
-    append: Boolean = false,
-    preserveWindow: Boolean = false,
   ): Boolean {
     val requestCacheScope = currentCacheScope()
     val requestLimit = limit?.takeIf { it > 0 }
@@ -5067,10 +4660,9 @@ class ChatController internal constructor(
             refresh.settingsSnapshots.clear()
             settingsMutationRevision(requestCacheScope)
           }
-        val params = sessionListParams(requestAgentId, requestLimit, archived, offset = offset)
+        val params = sessionListParams(requestAgentId, requestLimit, archived)
         val res = requestGateway("sessions.list", params.toString())
-        val parsed = parseSessions(res, offset ?: 0)
-        val entries = parsed.sessions
+        val (entries, isTruncated) = parseSessions(res)
         val result = entries.map { session -> session.copy(ownerAgentId = requestAgentId) }
         var retainedSessionKey: String? = null
         val appliedSessions =
@@ -5092,24 +4684,16 @@ class ChatController internal constructor(
                   .firstOrNull {
                     it.key == activeSessionKey && it.ownerAgentId == requestAgentId
                   }?.takeIf { result.none { row -> row.key == activeSessionKey } }
-              val page = if (append) mergeSessionRosterPages(_sessions.value, result) else result
-              val sessions = if (selected == null || page.any { it.key == activeSessionKey }) page else page + selected
+              val sessions = if (selected == null) result else result + selected
               publishSessions(sessions)
               result.forEach { observeSessionSettings(it) }
               sessionsListArchived = archived
-              if (!append && !preserveWindow) sessionsListLimit = requestLimit
-              if (archived) {
-                clearSessionRosterPaging()
-              } else {
-                sessionRosterLoadedLimit = requestLimit?.plus(offset ?: 0)
-                sessionRosterNextOffset = parsed.nextOffset
-                sessionRosterHasMoreMutable.value = parsed.hasMore
-              }
+              sessionsListLimit = requestLimit
               val activeOutsideLocalWindow =
                 sessions
                   .drop(MAX_CACHED_SESSIONS)
                   .any { session -> session.key == activeSessionKey }
-              retainedSessionKey = activeSessionKey.takeIf { selected != null || parsed.isTruncated || activeOutsideLocalWindow }
+              retainedSessionKey = activeSessionKey.takeIf { selected != null || isTruncated || activeOutsideLocalWindow }
               pruneRunTelemetryToAuthoritativeOwnership()
               publishRunPresentation()
               sessions
@@ -5154,144 +4738,90 @@ class ChatController internal constructor(
     _modelCatalog.value = emptyList()
     chatMetadataScope = nextScope
     chatMetadataLoaded = false
-    chatMetadataNeedsStatusRefresh = false
   }
 
-  private fun isChatMetadataNotice(text: NativeText?): Boolean =
-    text == chatMetadataLoadError || text == chatMetadataRefreshError ||
-      (text != null && text == chatMetadataCatalogWarning)
-
-  private fun catalogRefreshWarning(catalog: GatewayModelCatalogResult): NativeText {
-    val providers = catalog.failedProviders.take(3).joinToString(", ") + if (catalog.failedProviders.size > 3) ", …" else ""
-    return when {
-      providers.isNotEmpty() && catalog.models.isNotEmpty() -> {
-        nativeText("Some models could not be refreshed (\$providers). Available models can still be selected. Tap Refresh to retry.", providers)
-      }
-
-      providers.isNotEmpty() -> {
-        nativeText("Could not refresh models from \$providers. Tap Refresh to retry.", providers)
-      }
-
-      catalog.nativeRefreshFailed && catalog.models.isNotEmpty() -> {
-        nativeText("Native model discovery failed. Available models can still be selected. Tap Refresh to retry.")
-      }
-
-      catalog.nativeRefreshFailed -> {
-        nativeText("Native model discovery failed. Tap Refresh to retry.")
-      }
-
-      catalog.models.isNotEmpty() -> {
-        nativeText("Some models could not be refreshed. Available models can still be selected. Tap Refresh to retry.")
-      }
-
-      else -> {
-        chatMetadataRefreshError
-      }
-    }
-  }
-
-  private suspend fun fetchChatMetadata(refresh: ChatMetadataRefresh) {
-    val requestSequence = refresh.sequence
-    val requestCacheScope = refresh.cacheScope
-    val metadataScope = refresh.metadataScope
+  private suspend fun fetchChatMetadata(requestSequence: Long = chatMetadataRequestSequence.incrementAndGet()) {
+    val requestCacheScope = currentCacheScope()
+    val metadataScope = currentChatMetadataScope() ?: return
 
     fun isCurrent(): Boolean =
       requestSequence == chatMetadataRequestSequence.get() &&
         requestCacheScope == currentCacheScope() &&
         metadataScope == currentChatMetadataScope()
 
-    try {
-      val requestSelection =
-        synchronized(gatewayScopeApplyLock) {
-          if (requestSequence != chatMetadataRequestSequence.get()) return
-          if (chatMetadataScope != metadataScope) {
-            clearChatMetadata(metadataScope)
-            disableSwarmProgress()
-          }
-          currentSessionActionSnapshot(_sessionKey.value)
+    val requestSelection =
+      synchronized(gatewayScopeApplyLock) {
+        if (requestSequence != chatMetadataRequestSequence.get()) return
+        if (chatMetadataScope != metadataScope) {
+          clearChatMetadata(metadataScope)
+          disableSwarmProgress()
         }
-      var requestedSwarmState: Boolean? = null
-      var metadataLoaded = false
-      runCatchingCancellable {
-        val root =
-          requestGatewayJson(
-            requestCacheScope?.gatewayId,
-            "chat.metadata",
-            metadataScope.params(gatewayAdvertisesCapability(SESSION_SCOPED_CHAT_METADATA_CAPABILITY) == true),
-          ).asObjectOrNull()
-        val metadataSwarmEnabled = root?.get("swarmEnabled").asBooleanOrNull() == true
-        synchronized(gatewayScopeApplyLock) {
-          if (!isCurrent()) return
-          _commands.value = parseChatCommands(root)
-          synchronized(swarmLock) { swarmEnabled = metadataSwarmEnabled }
-          requestedSwarmState = metadataSwarmEnabled
+        currentSessionActionSnapshot(_sessionKey.value)
+      }
+    var requestedSwarmState: Boolean? = null
+    runCatchingCancellable {
+      val root =
+        requestGatewayJson(
+          requestCacheScope?.gatewayId,
+          "chat.metadata",
+          metadataScope.params(gatewayAdvertisesCapability(SESSION_SCOPED_CHAT_METADATA_CAPABILITY) == true),
+        ).asObjectOrNull()
+      val metadataSwarmEnabled = root?.get("swarmEnabled").asBooleanOrNull() == true
+      synchronized(gatewayScopeApplyLock) {
+        if (!isCurrent()) return
+        _commands.value = parseChatCommands(root)
+        synchronized(swarmLock) { swarmEnabled = metadataSwarmEnabled }
+        requestedSwarmState = metadataSwarmEnabled
+      }
+      val catalogParams =
+        buildJsonObject {
+          put("agentId", JsonPrimitive(metadataScope.agentId))
+          put("sessionKey", JsonPrimitive(metadataScope.sessionKey))
+          put("view", JsonPrimitive("configured"))
+          put("includeDetails", JsonPrimitive(true))
         }
-        metadataLoaded = true
-        val catalogParams =
-          buildJsonObject {
-            put("agentId", JsonPrimitive(metadataScope.agentId))
-            put("sessionKey", JsonPrimitive(metadataScope.sessionKey))
-            put("view", JsonPrimitive("configured"))
-            put("includeDetails", JsonPrimitive(true))
-          }
-        val catalogSupported = gatewayAdvertisesCapability(SESSION_SCOPED_MODEL_CATALOG_CAPABILITY) == true
-        val catalogResult =
-          if (catalogSupported) {
-            requestGatewayJson(requestCacheScope?.gatewayId, GatewayMethod.ModelsList.rawValue, catalogParams).jsonObject
-          } else {
-            null
-          }
-        synchronized(gatewayScopeApplyLock) {
-          if (isCurrent()) {
-            val catalog = parseGatewayModelCatalog(catalogResult)
-            _modelCatalog.value = catalog.models
-            val refreshFailed = catalog.refreshFailed
-            chatMetadataLoaded = true
-            chatMetadataNeedsStatusRefresh = refreshFailed || catalog.hasPendingProviders
-            _sessions.value.firstOrNull { it.key == _sessionKey.value }?.let(::publishSelectedSessionSettings)
-            if (requestSelection != null && isCurrentSessionAction(requestSelection)) {
-              if (!catalogSupported && _errorText.value == null) {
-                updateLocalizedErrorText(nativeText("Update your Gateway to use session model choices."))
-              } else if (refreshFailed && (_errorText.value == null || isChatMetadataNotice(_errorText.value))) {
-                val warning = catalogRefreshWarning(catalog)
-                chatMetadataCatalogWarning = warning
-                updateLocalizedErrorText(warning)
-              } else if (!refreshFailed && isChatMetadataNotice(_errorText.value)) {
-                updateErrorText(null)
-                chatMetadataCatalogWarning = null
-              }
+      val catalogSupported = gatewayAdvertisesCapability(SESSION_SCOPED_MODEL_CATALOG_CAPABILITY) == true
+      val catalogResult =
+        if (catalogSupported) {
+          requestGatewayJson(requestCacheScope?.gatewayId, GatewayMethod.ModelsList.rawValue, catalogParams).jsonObject
+        } else {
+          null
+        }
+      synchronized(gatewayScopeApplyLock) {
+        if (isCurrent()) {
+          val catalog = parseGatewayModelCatalog(catalogResult)
+          _modelCatalog.value = catalog.models
+          val refreshFailed = catalog.refreshFailed
+          chatMetadataLoaded = true
+          _sessions.value.firstOrNull { it.key == _sessionKey.value }?.let(::publishSelectedSessionSettings)
+          if (requestSelection != null && isCurrentSessionAction(requestSelection)) {
+            if (!catalogSupported && _errorText.value == null) {
+              updateLocalizedErrorText(nativeText("Update your Gateway to use session model choices."))
+            } else if (refreshFailed && (_errorText.value == null || _errorText.value == chatMetadataRefreshError)) {
+              updateLocalizedErrorText(chatMetadataRefreshError)
+            } else if (!refreshFailed && _errorText.value == chatMetadataRefreshError) {
+              updateErrorText(null)
             }
           }
         }
-      }.onFailure {
-        synchronized(gatewayScopeApplyLock) {
-          if (isCurrent()) chatMetadataNeedsStatusRefresh = true
-          if (
-            isCurrent() &&
-            requestSelection != null &&
-            isCurrentSessionAction(requestSelection) &&
-            (_errorText.value == null || isChatMetadataNotice(_errorText.value))
-          ) {
-            updateLocalizedErrorText(if (metadataLoaded) chatMetadataRefreshError else chatMetadataLoadError)
-          }
-        }
       }
-      if (!isCurrent()) return
-      when (requestedSwarmState) {
-        true -> refreshSwarmSessions()
-        false -> resetSwarmProgress()
-        null -> Unit
-      }
-    } finally {
+    }.onFailure {
       synchronized(gatewayScopeApplyLock) {
-        if (chatMetadataRefresh === refresh) {
-          chatMetadataRefresh = null
-          // A clean response already observes settlement. Only incomplete status needs catch-up.
-          if (isCurrent() && refresh.statusRequested && (!chatMetadataLoaded || chatMetadataNeedsStatusRefresh)) {
-            refreshChatMetadata(ChatMetadataRefreshReason.Status)
-          }
+        if (
+          isCurrent() &&
+          requestSelection != null &&
+          isCurrentSessionAction(requestSelection) &&
+          _errorText.value == null
+        ) {
+          updateLocalizedErrorText(chatMetadataRefreshError)
         }
       }
+    }
+    if (!isCurrent()) return
+    when (requestedSwarmState) {
+      true -> refreshSwarmSessions()
+      false -> resetSwarmProgress()
+      null -> Unit
     }
   }
 
@@ -5441,23 +4971,7 @@ class ChatController internal constructor(
     }
   }
 
-  private suspend fun fetchSessionsForCurrentWindow(
-    limit: Int? = null,
-    archived: Boolean? = null,
-  ): Boolean =
-    sessionRosterLoadMutex.withLock {
-      val requestArchived = archived ?: sessionsListArchived
-      val pageSize = limit?.takeIf { it > 0 } ?: sessionsListLimit ?: SIDEBAR_SESSION_ROSTER_LIMIT.takeUnless { requestArchived }
-      val loadedLimit =
-        sessionRosterLoadedLimit.takeIf {
-          !requestArchived && !sessionsListArchived && (limit == null || limit == sessionsListLimit)
-        }
-      fetchSessions(
-        limit = loadedLimit?.let { maxOf(it, pageSize ?: it) } ?: pageSize,
-        archived = requestArchived,
-        preserveWindow = loadedLimit != null,
-      )
-    }
+  private suspend fun fetchSessionsForCurrentWindow(): Boolean = fetchSessions(limit = sessionsListLimit, archived = sessionsListArchived)
 
   private fun refreshSessionsForCurrentWindow() {
     scope.launch { fetchSessionsForCurrentWindow() }
@@ -5536,8 +5050,8 @@ class ChatController internal constructor(
             applied = true
           }
           if (!applied || lease?.isCurrent() != true || !synchronized(gatewayScopeApplyLock) { ownsSelection() }) return@async
-          if (healthy == true) refreshChatMetadata(ChatMetadataRefreshReason.Health)?.join()
-          if (refresh.refreshSessions && lease.isCurrent() && synchronized(gatewayScopeApplyLock) { ownsSelection() }) fetchSessionsForCurrentWindow()
+          if (healthy == true && !hasCurrentChatMetadata()) fetchChatMetadata()
+          if (refresh.refreshSessions && lease.isCurrent() && synchronized(gatewayScopeApplyLock) { ownsSelection() }) fetchSessions(limit = 50)
         } finally {
           synchronized(gatewayScopeApplyLock) { refresh.claimed = false }
         }
@@ -5628,17 +5142,6 @@ class ChatController internal constructor(
     if (result !is ChatOutboxEnqueueResult.Queued) return null
     publishOutbox()
     return result.item
-  }
-
-  /**
-   * Bytes for a queued row's photo thumbnail, read straight from the durable outbox chunks.
-   * Only image attachments of a row this controller currently shows qualify, and only up to the
-   * composer image ceiling, so the preview never pulls audio/video or an unbounded blob.
-   */
-  suspend fun loadOutboxImagePreview(attachment: ChatOutboxAttachment): ByteArray? {
-    if (!attachment.isOutboxPreviewImage()) return null
-    if (_outboxItems.value.none { row -> row.attachments.any { it.id == attachment.id } }) return null
-    return runCatching { commandOutbox.loadAttachmentBytes(attachment.id) }.getOrNull()?.takeIf { it.isNotEmpty() }
   }
 
   /** Re-queues a failed outbox item and flushes immediately when the gateway is healthy. */
@@ -6324,7 +5827,6 @@ class ChatController internal constructor(
         is OutboxSendResult.Acknowledged -> {}
       }
       val ack = result.ack
-      if (direct != null) unknownOutcomeRunIds.remove(item.id)
       // Interactive sends retain their existing permissive ACK policy. Reconnect requires a
       // recognized admission status and run ID before it adopts a previously hidden run.
       val accepted =
@@ -6364,19 +5866,14 @@ class ChatController internal constructor(
     }
 
     suspend fun fail(err: Throwable): OutboxSendOutcome =
-      when {
-        err is CancellationException -> {
+      when (err) {
+        is CancellationException -> {
           // Process teardown leaves the claim for startup recovery. The direct caller's
           // UI lifetime does not cancel the controller-owned dispatch.
           throw err
         }
 
-        err is GatewayRequestNotEnqueued ||
-          (
-            err is GatewayRequestRejected && err.gatewayError.code == "UNAVAILABLE" &&
-              err.gatewayError.details?.reason == "gateway-restarting" && err.gatewayError.details.retryable
-          ) -> {
-          // The restart admission fence rejected before execution; preserve the same ID for reconnect.
+        is GatewayRequestNotEnqueued -> {
           persist(ChatOutboxStatus.Queued, if (direct != null) err.message else err.message ?: "send failed")
           direct?.let { settleDirectSendRun(it, item.id) }
           if (direct == null || direct.gatewayScope == currentCacheScope()) _healthOk.value = false
@@ -6384,7 +5881,7 @@ class ChatController internal constructor(
           OutboxSendOutcome.Stop
         }
 
-        err is GatewayRequestDefinitiveFailure -> {
+        is GatewayRequestDefinitiveFailure -> {
           // A rejection can be a cached result from an admitted run; it never permits replay.
           val persisted = persist(ChatOutboxStatus.Failed, OUTBOX_DELIVERY_UNCONFIRMED_ERROR)
           if (direct != null) {
@@ -6396,7 +5893,7 @@ class ChatController internal constructor(
           if (direct == null && persisted == null) OutboxSendOutcome.Stop else OutboxSendOutcome.Continue
         }
 
-        err is GatewayRequestOutcomeUnknown -> {
+        is GatewayRequestOutcomeUnknown -> {
           // Interactive ambiguity retains its live owner for history recovery; reconnect
           // has no pre-ACK projection and parks the input for explicit retry instead.
           persist(
@@ -6595,7 +6092,6 @@ class ChatController internal constructor(
     val swarmKind = swarmKindElement.asStringOrNull()?.trim()
     if (swarmEvent && (swarmKind == "phase" || swarmKind == "log")) return
     val reason = payload["reason"].asStringOrNull()
-    if (reason == "groups") refreshSessionGroups()
     if (isSessionSettingsMutation(payload)) {
       val session = eventSessionObject(payload)
       val key = payload["sessionKey"].asStringOrNull() ?: session?.get("key").asStringOrNull()
@@ -6747,37 +6243,11 @@ class ChatController internal constructor(
     if (reason == "compact") {
       // Compaction events omit cleared fields. Read the full owner snapshot rather
       // than treating those omissions as a patch or inferring usage from the transcript.
-      if (eventKey == _sessionKey.value) refreshHistoryForRecovery(reopenWindow = true) else refreshSessionsForCurrentWindow()
+      if (eventKey == _sessionKey.value) refreshHistoryForRecovery() else refreshSessionsForCurrentWindow()
       return
-    }
-    if (eventKey == _sessionKey.value && (reason == "reset" || phase == "reset")) {
-      synchronized(gatewayScopeApplyLock) {
-        val history = historyWindow?.takeIf { it.owner == currentHistoryOwner() }?.history
-        if (history != null && (history.deltaCursor != null || history.olderCursor != null || history.newerCursor != null)) {
-          refreshHistoryForRecovery(reopenWindow = true)
-        }
-      }
-      // Reset metadata must still reach the session settings owner below so queued
-      // writes observe the new session identity. Snapshot-only reads stay unchanged.
     }
     // Durable transcript invalidations need no session snapshot or chat terminal event.
     if (eventKey == _sessionKey.value && (payload["message"] is JsonObject || phase == "message")) {
-      val liveWindow = synchronized(gatewayScopeApplyLock) { historyWindow?.takeIf { it.owner == currentHistoryOwner() } }
-      val owner = liveWindow?.owner
-      scope.launch {
-        liveWindow?.mutex?.withLock {
-          synchronized(gatewayScopeApplyLock) {
-            val window = historyWindow?.takeIf { it.owner == owner && owner == currentHistoryOwner() && it.history.deltaCursor != null }
-            if (window != null) {
-              val live = runCatching { reduceSessionMessage(window.liveMessages, payload, eventKey) }.getOrNull()
-              if (live != null) {
-                historyWindow = window.copy(liveMessages = live)
-                _messages.value = mergeOptimisticMessages(mergeHistoryMessages(window.history.messages, live), optimisticMessagesByRunId.values)
-              }
-            }
-          }
-        }
-      }
       refreshCurrentHistoryBestEffort(purpose = HistoryRefreshPurpose.Transcript)
     }
     val metadataMutation = isSessionSettingsMutation(payload)
@@ -7125,16 +6595,9 @@ class ChatController internal constructor(
     text: String,
   ) {
     synchronized(gatewayScopeApplyLock) {
-      val owner = liveRunOwner(runId)
-      val previous = streamingAssistantState.value
-      val key = if (previous != null && previous.owner == owner) previous.readerKey else owner?.let { localRunKey(it.runId) }
-      setStreamingAssistant(StreamingAssistant(owner, text, key))
+      streamingAssistantOwner = liveRunOwner(runId)
+      _streamingAssistantText.value = text
     }
-  }
-
-  private fun setStreamingAssistant(value: StreamingAssistant?) {
-    streamingAssistantState.value = value
-    _streamingAssistantText.value = value?.text
   }
 
   private fun clearLiveRunUi(
@@ -7144,8 +6607,9 @@ class ChatController internal constructor(
     synchronized(gatewayScopeApplyLock) {
       val retiringOwner = if (runId != null && owner != null) ChatRunOwner(owner, runId) else null
       if (runId != null && retiringOwner == null) return
-      if (runId == null || streamingAssistantState.value?.owner == retiringOwner) {
-        setStreamingAssistant(null)
+      if (runId == null || streamingAssistantOwner == retiringOwner) {
+        streamingAssistantOwner = null
+        _streamingAssistantText.value = null
       }
       if (runId == null) {
         turnToolCallsById.clear()
@@ -7306,14 +6770,12 @@ class ChatController internal constructor(
 
   private fun clearProgressCard(clearScopeKey: Boolean = true) {
     progressCardFetchGeneration.incrementAndGet()
-    progressCardNeedsRetry = false
     if (clearScopeKey) progressCardScopeKey = null
     _progressCard.value = null
   }
 
   private fun refreshProgressCard() {
     val generation = progressCardFetchGeneration.incrementAndGet()
-    progressCardNeedsRetry = false
     if (gatewayAdvertisesMethod("progressCard.get") == false) return
     val sessionKey = normalizeRequestedSessionKey(_sessionKey.value)
     val agentId = resolveAgentIdForSessionKey(sessionKey)
@@ -7368,13 +6830,10 @@ class ChatController internal constructor(
       } catch (err: CancellationException) {
         throw err
       } catch (err: Throwable) {
-        publishGatewayState(lease, ::isCurrent) {
-          progressCardNeedsRetry = true
-          if (err is GatewayRequestRejected && err.gatewayError.details?.code == "SESSION_PARTICIPATION_REQUIRED") {
-            _progressCard.value = null
-          }
+        if (err is GatewayRequestRejected && err.gatewayError.details?.code == "SESSION_PARTICIPATION_REQUIRED") {
+          publishGatewayState(lease, ::isCurrent) { _progressCard.value = null }
         }
-        // Failed reads retry on health; successful snapshots wait for a change event.
+        // Transient failures retain the last durable card.
         Log.w("OpenClawChat", "Progress card refresh failed: ${err.message}")
       }
     }
@@ -7579,8 +7038,7 @@ class ChatController internal constructor(
       val previousOwner = owner?.let { ChatRunOwner(it, oldRunId) }
       if (previousOwner != null) {
         val nextOwner = previousOwner.copy(runId = newRunId)
-        val stream = streamingAssistantState.value
-        if (stream?.owner == previousOwner) setStreamingAssistant(stream.copy(owner = nextOwner))
+        if (streamingAssistantOwner == previousOwner) streamingAssistantOwner = nextOwner
         turnToolCallsById.entries.filter { it.key.first == previousOwner }.forEach { (key, tool) ->
           turnToolCallsById.remove(key)
           turnToolCallsById.putIfAbsent(nextOwner to tool.toolCallId, tool)
@@ -7793,165 +7251,33 @@ class ChatController internal constructor(
     scope.launch { refresh() }
   }
 
-  private class InvalidHistoryCursor : IllegalStateException("History changed; reload the conversation.")
-
-  private suspend fun refreshLoadedHistory(
-    previous: ChatHistory,
-    tail: ChatHistory,
-    readOlder: suspend (String, Int) -> ChatHistory,
-  ): ChatHistory {
-    if (tail.olderCursor == null || tail.sessionId == null || tail.sessionId != previous.sessionId) return tail
-    val target = previous.oldestPosition() ?: return tail
-    var boundary = tail.oldestPosition() ?: return tail
-    val throughBeginning = previous.olderComplete
-    if (boundary.source != target.source || (!throughBeginning && boundary.rawSeq <= target.rawSeq)) return tail
-    val tailIds = tail.messages.mapNotNullTo(mutableSetOf()) { it.entryId }
-    // Do not traverse an unbounded unseen backlog after a disjoint tail. Its older cursor remains usable.
-    if (previous.messages.none { it.entryId in tailIds }) return tail
-
-    // Byte limits can split even a small window. Follow the fresh paging cursors
-    // only as far as the previous physical boundary; a placed activity may display earlier.
-    val seen = mutableSetOf<String>()
-    // Hidden rows before the first visible message still require current exhaustion evidence.
-    val floor = if (throughBeginning) 0L else target.rawSeq
-    val pages = mutableListOf<List<ChatMessage>>()
-    var page = tail
-    while (throughBeginning || boundary.rawSeq > floor) {
-      val cursor = page.olderCursor ?: break
-      // Hidden rows and placeholders can advance a cursor without exposing its physical offset.
-      if (!seen.add(cursor)) throw InvalidHistoryCursor()
-      val count = (boundary.rawSeq - floor).coerceIn(1L, CHAT_HISTORY_MAX_ENTRIES.toLong()).toInt()
-      page = readOlder(cursor, count)
-      if (page.sessionId != tail.sessionId || page.isDelta) throw InvalidHistoryCursor()
-      val next = page.oldestPosition()
-      if (next != null) {
-        if (next.source != target.source) throw InvalidHistoryCursor()
-        boundary = next
-      }
-      pages.add(page.messages)
-    }
-    // Keep the complete last page: its cursor can be anchored at a hidden row. Trimming it would leave a gap.
-    val joined = mergeHistoryMessages(tail.messages, pages.asReversed().flatten(), older = true)
-    return tail.copy(
-      messages = reconcileMessageIds(previous.messages, composeChatHistoryActivity(joined)),
-      olderCursor = page.olderCursor,
-      olderComplete = page.olderComplete,
-    )
-  }
-
   private fun parseHistory(
     historyJson: String,
     sessionKey: String,
     previousMessages: List<ChatMessage>,
-    previousHistory: ChatHistory? = null,
-    directional: Boolean = false,
   ): ChatHistory {
-    val root =
-      runCatching { json.parseToJsonElement(historyJson).asObjectOrNull() }.getOrNull()
-        ?: throw InvalidHistoryCursor()
-    val kind = root["kind"].asJsonStringOrNull()
-    if (kind == "reset" || root["windowReset"] == JsonPrimitive(true)) throw InvalidHistoryCursor()
-    val delta = kind == "delta"
-    if (kind != null && !delta) throw InvalidHistoryCursor()
-    if (delta && (previousHistory == null || directional || root.nonBlankString("deltaCursor") == null)) throw InvalidHistoryCursor()
-    val infoObject = root["sessionInfo"].asObjectOrNull()
-    val sessionInfo = infoObject?.let { parseSessionEntry(it, fallbackKey = sessionKey) }
-    if (root.nonBlankString("sessionKey")?.let { !sameOutboxSession(it, sessionKey) } == true) throw InvalidHistoryCursor()
-    val sid = root.nonBlankString("sessionId") ?: sessionInfo?.sessionId ?: previousHistory?.sessionId.takeIf { delta }
-    if (delta && sid != previousHistory?.sessionId) throw InvalidHistoryCursor()
-    val array =
-      root["messages"].asArrayOrNull()
-        ?: if (delta || directional || root.nonBlankString("deltaCursor") != null) throw InvalidHistoryCursor() else JsonArray(emptyList())
-    val activity =
-      try {
-        root["activity"]?.let { json.decodeFromJsonElement<List<ChatHistoryActivity>>(it) }?.associate { it.messageId to it.items }
-      } catch (_: IllegalArgumentException) {
-        throw InvalidHistoryCursor()
-      }
-    val messages =
-      if (delta) {
-        array.fold(checkNotNull(previousHistory).messages) { rows, element ->
-          reduceSessionMessage(rows, element.asObjectOrNull() ?: throw InvalidHistoryCursor(), sessionKey)
-        }
-      } else {
-        array.mapNotNull { element ->
-          val obj = element.asObjectOrNull() ?: throw InvalidHistoryCursor()
-          if (obj["role"].asJsonStringOrNull() == null) throw InvalidHistoryCursor()
-          parseMessage(obj)
-        }
-      }.map { message ->
-        if (activity?.containsKey(message.entryId) == true) message.copy(activity = activity[message.entryId]) else message
-      }
+    val root = json.parseToJsonElement(historyJson).asObjectOrNull() ?: return ChatHistory(sessionKey, null, null, emptyList())
+    val sid = root["sessionId"].asStringOrNull()
+    val thinkingLevel = root["thinkingLevel"].asStringOrNull()
+    val sessionInfo = root["sessionInfo"].asObjectOrNull()?.let { parseSessionEntry(it, fallbackKey = sessionKey) }
     val defaults = root["defaults"].asObjectOrNull()
+    val array = root["messages"].asArrayOrNull() ?: JsonArray(emptyList())
+
+    val activity = root["activity"]?.let { json.decodeFromJsonElement<List<ChatHistoryActivity>>(it) }?.associate { it.messageId to it.items }
+    val messages =
+      array
+        .mapNotNull { it.asObjectOrNull()?.let { message -> parseMessage(message) } }
+        .map { it.copy(activity = activity?.get(it.entryId)) }
+
     return ChatHistory(
       sessionKey = sessionKey,
       sessionId = sid,
-      // A cursor window can predate confirmed settings changes; only use current response metadata.
-      thinkingLevel = root["thinkingLevel"].asStringOrNull() ?: sessionInfo?.thinkingLevel,
-      messages = reconcileMessageIds(previousMessages, messages).distinctBy { it.id },
+      thinkingLevel = thinkingLevel,
+      messages = reconcileMessageIds(previous = previousMessages, incoming = messages),
       sessionInfo = sessionInfo,
       inFlightRun = parseInFlightRun(root),
-      defaultModelRef = if (delta) previousHistory?.defaultModelRef else providerQualifiedModelRef(defaults?.get("model").asStringOrNull(), defaults?.get("modelProvider").asStringOrNull()),
-      deltaCursor = root.nonBlankString("deltaCursor"),
-      olderCursor = if (delta) previousHistory?.olderCursor else root.nonBlankString("olderCursor"),
-      newerCursor = if (delta) previousHistory?.newerCursor else root.nonBlankString("newerCursor"),
-      activeLeafEntryId = infoObject.nonBlankString("activeLeafEntryId"),
-      hasActiveLeafEntryId = infoObject?.containsKey("activeLeafEntryId") == true,
-      isDelta = delta,
-      olderComplete =
-        if (delta) {
-          previousHistory?.olderComplete == true
-        } else {
-          // Directional pages omit hasMore; their older cursor supplies the boundary evidence.
-          root.nonBlankString("olderCursor") == null && (directional || root["hasMore"] == JsonPrimitive(false))
-        },
+      defaultModelRef = providerQualifiedModelRef(defaults?.get("model").asStringOrNull(), defaults?.get("modelProvider").asStringOrNull()),
     )
-  }
-
-  /** Canonical upsert shared by live session.message and cursor replay. */
-  private fun reduceSessionMessage(
-    messages: List<ChatMessage>,
-    payload: JsonObject,
-    sessionKey: String,
-  ): List<ChatMessage> {
-    if (payload.nonBlankString("sessionKey")?.let { !sameOutboxSession(it, sessionKey) } == true) throw InvalidHistoryCursor()
-    val agentId = resolveAgentIdForSessionKey(sessionKey)
-    if (payload.nonBlankString("agentId")?.let { it != agentId } == true) throw InvalidHistoryCursor()
-    val obj = payload["message"].asObjectOrNull() ?: throw InvalidHistoryCursor()
-    // Anchored activity can precede the cursor. A full page owns its composed
-    // position; never append it at the tail and commit past it (Apple parity).
-    if (obj["__openclaw"]
-        .asObjectOrNull()
-        ?.get("transcriptPosition")
-        .asObjectOrNull()
-        ?.get("activity") is JsonObject
-    ) {
-      throw InvalidHistoryCursor()
-    }
-    val content = obj["content"]
-    if (content !is JsonArray && content.asJsonStringOrNull() == null && obj["text"].asJsonStringOrNull() == null) throw InvalidHistoryCursor()
-    val parsed = parseMessage(obj) ?: throw InvalidHistoryCursor()
-    val message = parsed.copy(entryId = parsed.entryId ?: payload.nonBlankString("messageId"))
-    if (message.entryId == null) throw InvalidHistoryCursor()
-    return mergeHistoryMessages(messages, listOf(message))
-  }
-
-  private fun mergeHistoryMessages(
-    previous: List<ChatMessage>,
-    incoming: List<ChatMessage>,
-    older: Boolean = false,
-  ): List<ChatMessage> {
-    val canonical = previous.filter { it.entryId != null }.associateBy { it.entryId }
-    val reconciled =
-      incoming.map { message ->
-        val old = canonical[message.entryId]
-        if (old == null) message else message.copy(id = old.id, content = preserveOptimisticAudioDuration(old, message))
-      }
-    val replacements = reconciled.associateBy { it.id }
-    val existingIds = previous.mapTo(mutableSetOf()) { it.id }
-    val added = reconciled.filter { it.id !in existingIds }.distinctBy { it.id }
-    val retained = previous.map { replacements[it.id] ?: it }
-    return if (older) added + retained else retained + added
   }
 
   private fun parseMessage(
@@ -7991,10 +7317,6 @@ class ChatController internal constructor(
           ?.trim()
           ?.takeIf(String::isNotEmpty),
       entryId = metadata?.get("id").asJsonStringOrNull()?.takeIf { it.isNotBlank() },
-      displayPosition =
-        metadata?.get("transcriptPosition").asObjectOrNull()?.let { position ->
-          runCatching { json.decodeFromJsonElement<ChatHistoryPosition>(position) }.getOrNull()?.takeIf { it.source.isNotBlank() && it.rawSeq >= 0 }
-        },
       turnBoundary = metadata?.get("turnBoundary") == JsonPrimitive(true),
       phase = if (role == "assistant") parseChatAssistantPhase(obj) else null,
       isError = isChatToolError(obj) || obj["stopReason"].asStringOrNull() in setOf("error", "aborted"),
@@ -8050,8 +7372,6 @@ class ChatController internal constructor(
   private data class SessionListResult(
     val sessions: List<ChatSessionEntry>,
     val isTruncated: Boolean,
-    val hasMore: Boolean = false,
-    val nextOffset: Int? = null,
   )
 
   private data class SessionSettingsPatchResolution(
@@ -8063,10 +7383,7 @@ class ChatController internal constructor(
     val entry: ChatSessionEntry?,
   )
 
-  private fun parseSessions(
-    jsonString: String,
-    requestedOffset: Int = 0,
-  ): SessionListResult {
+  private fun parseSessions(jsonString: String): SessionListResult {
     val root =
       json.parseToJsonElement(jsonString).asObjectOrNull()
         ?: return SessionListResult(emptyList(), isTruncated = false)
@@ -8076,13 +7393,10 @@ class ChatController internal constructor(
         ?.mapNotNull { item -> parseSessionEntry(item.asObjectOrNull()) }
         .orEmpty()
     val totalCount = root["totalCount"].asLongOrNull()
-    val loadedEnd = requestedOffset + sessions.size
-    val more = root["hasMore"].asBooleanOrNull() ?: (totalCount != null && totalCount > loadedEnd.toLong())
-    val nextOffset =
-      (root["nextOffset"].asLongOrNull()?.toInt() ?: loadedEnd)
-        .takeIf { more && sessions.isNotEmpty() && it > requestedOffset }
-    val isTruncated = more || (totalCount != null && totalCount > loadedEnd.toLong())
-    return SessionListResult(sessions, isTruncated, nextOffset != null, nextOffset)
+    val isTruncated =
+      root["hasMore"].asBooleanOrNull() == true ||
+        (totalCount != null && totalCount > sessions.size)
+    return SessionListResult(sessions, isTruncated)
   }
 
   private fun parseSessionEntry(
@@ -8113,7 +7427,6 @@ class ChatController internal constructor(
       derivedTitle = obj["derivedTitle"].asStringOrNull()?.trim(),
       label = obj["label"].asStringOrNull()?.trim(),
       autoLabel = obj["autoLabel"].asStringOrNull()?.trim(),
-      kind = obj["kind"].asStringOrNull()?.trim(),
       category = obj["category"].asStringOrNull()?.trim(),
       color =
         obj["color"]
@@ -8173,7 +7486,6 @@ class ChatController internal constructor(
       hasActiveRunMetadata = "hasActiveRun" in obj || "activeRunIds" in obj,
       hasActiveRunIdsMetadata = "activeRunIds" in obj,
       parentSessionKey = obj["parentSessionKey"].asStringOrNull()?.trim(),
-      sidebarRoot = obj["sidebarRoot"].asBooleanOrNull(),
       worktreeId = obj["worktree"].asObjectOrNull()?.nonBlankString("id"),
       hasWorktreeMetadata = "worktree" in obj,
       spawnDepth = obj["spawnDepth"].asLongOrNull()?.toInt(),
@@ -8718,14 +8030,12 @@ private fun sessionListParams(
   limit: Int?,
   archived: Boolean = false,
   search: String? = null,
-  offset: Int? = null,
 ): JsonObject =
   buildJsonObject {
     put("includeGlobal", JsonPrimitive(true))
     put("includeUnknown", JsonPrimitive(false))
     put("agentId", JsonPrimitive(ownerAgentId))
     if (limit != null) put("limit", JsonPrimitive(limit))
-    if (offset != null) put("offset", JsonPrimitive(offset))
     if (search != null) put("search", JsonPrimitive(search))
     if (archived) put("archived", JsonPrimitive(true))
   }
@@ -8987,44 +8297,17 @@ private fun managedMediaAttachmentId(rawUrl: String?): String? {
 }
 
 internal fun parseChatMessageContents(obj: JsonObject): List<ChatMessageContent> {
-  val parsed =
+  val content =
     obj["content"].asArrayOrNull()?.mapNotNull(::parseChatMessageContent)
       ?: obj["content"].asStringOrNull()?.let { listOf(ChatMessageContent(type = "text", text = it)) }
       ?: obj["text"].asStringOrNull()?.let { listOf(ChatMessageContent(type = "text", text = it)) }
       ?: emptyList()
-  val content = parsed + parseHistoryMediaImages(obj, parsed)
   val transcriptAudio = parseTranscriptAudioContents(obj)
   if (transcriptAudio.isEmpty()) return content
-  val matched = BooleanArray(transcriptAudio.size)
-  val mergedContent =
-    content.map { part ->
-      if (part.type != "audio") return@map part
-      val index =
-        transcriptAudio.indices.firstOrNull { !matched[it] && part.isSameAttachmentAs(transcriptAudio[it]) }
-          ?: return@map part
-      matched[index] = true
-      val fact = transcriptAudio[index]
-      part.copy(
-        mimeType = part.mimeType ?: fact.mimeType,
-        fileName = part.fileName ?: fact.fileName,
-        sizeBytes = fact.sizeBytes ?: part.sizeBytes,
-        durationMs = fact.durationMs ?: part.durationMs,
-        transcribed = part.transcribed || fact.transcribed,
-      )
+  return content +
+    transcriptAudio.filterNot { audio ->
+      content.any { it.mimeType == audio.mimeType && it.fileName == audio.fileName }
     }
-  return mergedContent +
-    transcriptAudio.filterIndexed { index, audio ->
-      !matched[index] && mergedContent.none { it.isSameAttachmentAs(audio) }
-    }
-}
-
-/**
- * Text and other identity-less parts also carry null MIME and filename, so a bare audio fact
- * (`kind: "audio"` only) may stand in only for an existing audio part, never for the text.
- */
-private fun ChatMessageContent.isSameAttachmentAs(audio: ChatMessageContent): Boolean {
-  if (mimeType != audio.mimeType || fileName != audio.fileName) return false
-  return type == "audio" || mimeType != null || fileName != null
 }
 
 internal fun parseChatMessageUsage(obj: JsonObject): ChatMessageUsage? {
@@ -9065,67 +8348,7 @@ internal fun parseChatMessageCost(obj: JsonObject): ChatMessageCost? {
   return parse(direct) ?: parse(nested)
 }
 
-/**
- * When the Gateway rewrites a user turn (e.g. with a voice transcription) the photo can survive
- * only in `__openclaw.media`. Restore managed and canonical inbound images; inbound
- * references are loaded through the Gateway's authenticated assistant-media route.
- */
-private fun parseHistoryMediaImages(
-  obj: JsonObject,
-  existing: List<ChatMessageContent>,
-): List<ChatMessageContent> {
-  val facts = obj["__openclaw"].asObjectOrNull()?.get("media").asArrayOrNull() ?: return emptyList()
-  return facts.mapNotNull { element ->
-    val fact = element.asObjectOrNull() ?: return@mapNotNull null
-    val mimeType = fact["contentType"].asStringOrNull()
-    val kind = fact["kind"].asStringOrNull() ?: mimeType?.substringBefore('/')
-    if (kind != "image" || mimeType.equals("image/svg+xml", ignoreCase = true)) return@mapNotNull null
-    val url = (fact["url"] ?: fact["path"]).asStringOrNull()?.trim()
-    val artifactId = managedImageArtifactId(url)
-    if (artifactId == null && !isInboundMediaSource(url)) return@mapNotNull null
-    if (existing.any { it.type == "image" && ((artifactId != null && it.artifactId == artifactId) || (url != null && it.url == url)) }) {
-      return@mapNotNull null
-    }
-    ChatMessageContent(
-      type = "image",
-      mimeType = mimeType,
-      fileName = fact["fileName"].asStringOrNull(),
-      artifactId = artifactId,
-      url = url,
-      width = fact["width"].asLongOrNull()?.toInt(),
-      height = fact["height"].asLongOrNull()?.toInt(),
-      sizeBytes = fact["sizeBytes"].asLongOrNull(),
-    )
-  }
-}
-
-/**
- * Merges legacy `MediaPaths`/`MediaTypes` audio rows with canonical `__openclaw.media` facts.
- * When both describe the same file, the canonical fact wins (it carries duration, size and
- * transcription provenance) and the legacy row only fills a missing MIME type, so one audio row
- * is emitted per voice note.
- */
 private fun parseTranscriptAudioContents(obj: JsonObject): List<ChatMessageContent> {
-  val legacy = parseLegacyTranscriptAudioContents(obj)
-  val canonical = parseHistoryMediaAudio(obj)
-  val matched = BooleanArray(canonical.size)
-  val merged =
-    legacy.map { row ->
-      val index = canonical.indices.firstOrNull { !matched[it] && canonical[it].isSameAudioAs(row) } ?: return@map row
-      matched[index] = true
-      val fact = canonical[index]
-      fact.copy(
-        mimeType = fact.mimeType ?: row.mimeType,
-        fileName = fact.fileName ?: row.fileName,
-        transcribed = fact.transcribed || row.transcribed,
-      )
-    }
-  return merged + canonical.filterIndexed { index, _ -> !matched[index] }
-}
-
-private fun ChatMessageContent.isSameAudioAs(other: ChatMessageContent): Boolean = fileName == other.fileName && (mimeType == null || other.mimeType == null || mimeType == other.mimeType)
-
-private fun parseLegacyTranscriptAudioContents(obj: JsonObject): List<ChatMessageContent> {
   val paths =
     obj["MediaPaths"].asArrayOrNull()?.mapNotNull { it.asStringOrNull() }
       ?: obj["MediaPath"].asStringOrNull()?.let { listOf(it) }
@@ -9134,45 +8357,12 @@ private fun parseLegacyTranscriptAudioContents(obj: JsonObject): List<ChatMessag
     obj["MediaTypes"].asArrayOrNull()?.map { it.asStringOrNull().orEmpty() }
       ?: obj["MediaType"].asStringOrNull()?.let { listOf(it) }
       ?: emptyList()
-  val transcribedIndexes =
-    obj["MediaTranscribedIndexes"]
-      .asArrayOrNull()
-      ?.mapNotNull { it.asLongOrNull()?.toInt() }
-      ?.toSet()
-      .orEmpty()
   return paths.mapIndexedNotNull { index, path ->
     val mimeType = types.getOrNull(index)?.takeIf { it.startsWith("audio/") } ?: return@mapIndexedNotNull null
     ChatMessageContent(
       type = "audio",
       mimeType = mimeType,
       fileName = path.substringAfterLast('/').takeIf(String::isNotBlank),
-      transcribed = index in transcribedIndexes,
-    )
-  }
-}
-
-/**
- * Canonical transcript rows keep a sent voice note only as a durable `__openclaw.media` fact
- * (kind, label, duration); restore the voice row from it so history refreshes keep it.
- * Playback of `media://inbound/...` stays with the inbound loader, so no URL is guessed here.
- */
-private fun parseHistoryMediaAudio(obj: JsonObject): List<ChatMessageContent> {
-  val facts = obj["__openclaw"].asObjectOrNull()?.get("media").asArrayOrNull() ?: return emptyList()
-  return facts.mapNotNull { element ->
-    val fact = element.asObjectOrNull() ?: return@mapNotNull null
-    val mimeType = fact["contentType"].asStringOrNull() ?: fact["mimeType"].asStringOrNull()
-    val kind = fact["kind"].asStringOrNull() ?: mimeType?.substringBefore('/')
-    // An explicit `kind: "audio"` is enough; a MIME type, when present, must still be audio.
-    if (kind != "audio" || (mimeType != null && !mimeType.startsWith("audio/"))) return@mapNotNull null
-    ChatMessageContent(
-      type = "audio",
-      mimeType = mimeType,
-      fileName =
-        fact.nonBlankString("fileName")
-          ?: fact["url"].asStringOrNull()?.substringAfterLast('/')?.takeIf(String::isNotBlank),
-      sizeBytes = fact["sizeBytes"].asLongOrNull(),
-      durationMs = fact["durationMs"].asLongOrNull(),
-      transcribed = fact["transcribed"].asBooleanOrNull() == true,
     )
   }
 }
@@ -9229,7 +8419,6 @@ internal fun reconcileMessageIds(
 ): List<ChatMessage> {
   if (previous.isEmpty() || incoming.isEmpty()) return incoming
 
-  val previousByEntry = previous.filter { it.entryId != null }.associateBy { it.entryId }
   val messagesByKey = LinkedHashMap<String, ArrayDeque<ChatMessage>>()
   for (message in previous) {
     val key = messageIdentityKey(message) ?: continue
@@ -9237,18 +8426,9 @@ internal fun reconcileMessageIds(
   }
 
   return incoming.map { message ->
-    previousByEntry[message.entryId]?.let { canonical ->
-      messageIdentityKey(canonical)?.let { messagesByKey[it]?.remove(canonical) }
-      return@map message.copy(id = canonical.id, content = preserveOptimisticAudioDuration(canonical, message))
-    }
     val key = messageIdentityKey(message) ?: return@map message
-    val matches = messagesByKey[key]?.takeIf { it.isNotEmpty() } ?: return@map message
-    val matchIndex =
-      matches.indexOfFirst { previousMessage ->
-        message.entryId == null || previousMessage.entryId == null || message.entryId == previousMessage.entryId
-      }
-    if (matchIndex < 0) return@map message
-    val previousMessage = matches.removeAt(matchIndex)
+    val matches = messagesByKey[key] ?: return@map message
+    val previousMessage = matches.removeFirst()
     if (matches.isEmpty()) {
       messagesByKey.remove(key)
     }
@@ -9293,19 +8473,7 @@ internal fun mergeOptimisticMessages(
   val missingOptimistic = retainUnmatchedOptimisticMessages(incoming = incoming, optimistic = optimistic)
   if (missingOptimistic.isEmpty()) return incoming
 
-  val order = compareBy<ChatMessage> { it.timestampMs ?: Long.MAX_VALUE }.thenBy { it.id }
-  val pending = missingOptimistic.sortedWith(order)
-  return buildList(incoming.size + pending.size) {
-    var next = 0
-    for (message in incoming) {
-      // The completion time of placed activity does not order neighbouring turns.
-      if (message.displayPosition?.activity == null) {
-        while (next < pending.size && order.compare(pending[next], message) < 0) add(pending[next++])
-      }
-      add(message)
-    }
-    for (index in next until pending.size) add(pending[index])
-  }
+  return (incoming + missingOptimistic).sortedWith(compareBy<ChatMessage> { it.timestampMs ?: Long.MAX_VALUE }.thenBy { it.id })
 }
 
 internal fun retainUnmatchedOptimisticMessages(
@@ -9604,7 +8772,6 @@ internal fun mergeChatSessionEntry(
         existing.hasActiveRunIdsMetadata || next.hasActiveRunIdsMetadata
       },
     parentSessionKey = next.parentSessionKey ?: existing.parentSessionKey,
-    sidebarRoot = next.sidebarRoot ?: existing.sidebarRoot,
     worktreeId = if (next.hasWorktreeMetadata) next.worktreeId else existing.worktreeId,
     hasWorktreeMetadata = next.hasWorktreeMetadata || existing.hasWorktreeMetadata,
     spawnDepth = next.spawnDepth ?: existing.spawnDepth,
